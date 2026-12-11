@@ -11,6 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PIPE = r"\\.\pipe\anno117"
+# v2: initial release. v3 (game update, Oct 2026): adds TradeRoutes (4) and ItemOffers (5);
+# the AreaProductionStatistics layout is unchanged.
+SUPPORTED_VERSIONS = (2, 3)
+OPTIONAL_TYPES = {4: "TradeRoutes", 5: "ItemOffers"}
 FIELDS = [
     ("ProductGuid", "i"), ("ProductGeneration", "f"),
     ("ProductConsumption", "f"), ("ProductDelta", "f"),
@@ -61,8 +65,8 @@ def decode(data, version):
     result = {"type_id": kind}
     if kind == 0:
         result.update(type="Version", version=r.get("i"))
-    elif version != 2:
-        result.update(type="Undecoded", reason="Expected protocol version 2")
+    elif version not in SUPPORTED_VERSIONS:
+        result.update(type="Undecoded", reason="Unsupported protocol version " + str(version))
         return result
     elif kind == 1:
         result.update(type="SessionStart", name=r.string())
@@ -80,8 +84,16 @@ def decode(data, version):
             entry["BuildingGUIDtoAmount"] = r.mapping()
             entries.append(entry)
         result["entries"] = entries
+    elif kind in OPTIONAL_TYPES:
+        # Protocol v3 adds trade route and item offer messages. The companion does not
+        # use them yet; skip the payload instead of treating it as a protocol error.
+        result.update(type=OPTIONAL_TYPES[kind], skipped=True)
+        return result
     else:
-        result["type"] = "Unknown"
+        # Unknown message types from newer game versions are skipped, not fatal:
+        # dropping the pipe makes the game refuse a new connection.
+        result.update(type="Unknown", skipped=True)
+        return result
     result["trailing_bytes"] = len(data) - r.pos
     return result
 

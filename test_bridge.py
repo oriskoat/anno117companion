@@ -53,8 +53,29 @@ class BridgeChecks(unittest.TestCase):
         self.assertEqual(len(bridge.journal), 2)
         bridge.accept(b'\x02',2)
         self.assertEqual(bridge.snapshot()['areas'],[])
-        with self.assertRaises(ValueError):
-            bridge.accept(b'\x00\x03\x00\x00\x00',None)
+        # Protocol v3 is accepted; its new trade/item messages are skipped, not fatal.
+        self.assertEqual(bridge.accept(b'\x00\x03\x00\x00\x00',None)['version'],3)
+        self.assertEqual(bridge.accept(b'\x04'+struct.pack('<i',2)+b'\x99'*20,3)['type'],'TradeRoutes')
+        self.assertEqual(bridge.accept(b'\x05'+struct.pack('<i',0),3)['type'],'ItemOffers')
+        self.assertEqual(bridge.accept(b'\x09\x01\x02',3)['type'],'Unknown')
+        # An unknown future version keeps the connection but leaves data undecoded.
+        self.assertEqual(bridge.accept(b'\x00\x63\x00\x00\x00',None)['version'],99)
+        self.assertEqual(bridge.accept(b'\x01\x01x',99)['type'],'Undecoded')
+
+    def test_v3_production_and_nan_values(self):
+        import struct
+        from capture import FIELDS
+        bridge = Bridge({})
+        version = bridge.accept(struct.pack('<Bi', 0, 3), None)['version']
+        label = b'Island'
+        payload = struct.pack('<BBBBi',3,1,1,1,3245)+bytes([len(label)])+label+struct.pack('<qi',100,1)
+        for field, fmt in FIELDS:
+            payload += struct.pack('<'+fmt, float('nan') if field=='AverageProductivity' else 1)
+        payload += struct.pack('<ii',0,0)
+        bridge.accept(payload, version)
+        areas = bridge.snapshot()['areas']
+        self.assertEqual(len(areas), 1)
+        self.assertEqual(areas[0]['entries'][0]['AverageProductivity'], 0.0)
 
     def test_supply_does_not_allocate_surplus_twice_and_uses_ids(self):
         def area(island, delta):

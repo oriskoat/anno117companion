@@ -19,7 +19,7 @@ from urllib.parse import unquote, urlsplit, parse_qs
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from capture import PIPE, decode, read_exact
+from capture import PIPE, FIELDS, SUPPORTED_VERSIONS, decode, read_exact
 
 ROOT = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
 RESOURCE = Path(getattr(sys, '_MEIPASS', Path(__file__).parent))
@@ -153,12 +153,22 @@ class Bridge:
         if message.get('trailing_bytes', 0):
             raise ValueError('Unexpected trailing protocol bytes')
         kind = message['type']
-        if kind == 'Version' and message['version'] != 2:
-            raise ValueError('Unsupported Anno protocol version: ' + str(message['version']))
+        if kind == 'Version' and message['version'] not in SUPPORTED_VERSIONS:
+            # Keep the pipe open: the game accepts only one reader and may not accept a
+            # reconnect. Later messages are left undecoded instead.
+            with self.lock:
+                self.state.update(pipe_state='connected', protocol_version=message['version'],
+                                  last_error='Unsupported Anno protocol version: ' + str(message['version']))
+            return message
         received = now()
         if kind == 'AreaProductionStatistics':
             message['received_at'] = received
             for entry in message['entries']:
+                for field, _ in FIELDS:
+                    # The game can report NaN (e.g. productivity of 0 buildings).
+                    value = entry.get(field)
+                    if isinstance(value, float) and not math.isfinite(value):
+                        entry[field] = 0.0
                 entry['ProductNameEnglish'] = self.names.get(str(entry['ProductGuid']), {}).get('name_en')
                 for field, dest in [('BuildingGUIDtoAmount', 'BuildingsNamed'), ('WorkforceGUIDtoAmount', 'WorkforcesNamed')]:
                     entry[dest] = [{'guid': int(guid), 'name_en': self.names.get(guid, {}).get('name_en'), 'amount': amount}
@@ -232,7 +242,14 @@ class Bridge:
                         data = read_exact(pipe, size)
                         if version is None and data[0] != 0:
                             raise ValueError('Expected protocol version preamble')
-                        message = self.accept(data, version)
+                        try:
+                            message = self.accept(data, version)
+                        except ValueError as error:
+                            # One bad frame must not close the pipe: the game allows a single
+                            # reader and may refuse to reconnect. Framing stays intact, so skip it.
+                            with self.lock:
+                                self.state['last_error'] = 'Skipped message: ' + str(error)
+                            continue
                         if message['type'] == 'Version':
                             version = message['version']
             except (OSError, EOFError, ValueError) as error:
